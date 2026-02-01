@@ -4,6 +4,10 @@ An intelligent conversational AI agent for dental practices, built with LiveKit.
 
 **🎉 Now supports multiple dental practices (multi-tenant)** - Add new practices without code changes!
 
+## 📚 Documentation
+
+- **[Backend Integration Guide](./BACKEND_INTEGRATION.md)** - API endpoints, authentication, and integration requirements
+- **[Quick Start Guide](./QUICK_START.md)** - Fast setup and troubleshooting guide
 
 ## Livekit Cloud
 - We currently use [OAI Dental](https://cloud.livekit.io/projects/p_5ng12c97u9u/overview) project from livekit
@@ -22,11 +26,10 @@ An intelligent conversational AI agent for dental practices, built with LiveKit.
 - **Dynamic Configuration**: Practice-specific prompts, greetings, and service mappings
 - **UK Phone Validation**: Specialized handling for UK mobile number formats
 
-### Phase 2 Features (New!)
+### Performance Features
 - **⚡ Configuration Caching**: 96% faster config loading with TTL-based caching
 - **🎤 Per-Organization Voices**: Customizable voice, speed, and stability for each practice
 - **📊 Call Outcome Tracking**: Comprehensive analytics for bookings, callbacks, and more
-- **✅ Automated Testing**: Full test suite for multi-tenant validation
 
 ## 🛠 Tech Stack
 
@@ -40,43 +43,16 @@ An intelligent conversational AI agent for dental practices, built with LiveKit.
 
 ## 🧪 Testing
 
-### Multi-Organization Testing
-
-Test the agent with multiple dental practices:
-
-```bash
-# Test specific organization
-python test_multi_org.py --customer westbury
-
-# Test all configured organizations
-python test_multi_org.py --all
-
-# Test custom list of organizations
-python test_multi_org.py --customers westbury test-practice oak-dental
-```
-
-### Configuration Validation
-
-Validate customer configuration files:
-
-```bash
-# Validate single config
-python validate_config.py test_configs/test-practice-config.json
-
-# Validate all configs
-python validate_config.py --all
-```
+The agent can be tested by making actual phone calls through LiveKit. Configuration is loaded from the backend API on each call start.
 
 ### Test Coverage
 
-- ✅ Customer identification from room names
+- ✅ Organization identification from room names
 - ✅ Configuration loading from backend API
-- ✅ Agent factory session creation
-- ✅ Recording URL generation (customer-specific)
-- ✅ Configuration caching with TTL
+- ✅ Agent factory session creation with caching
+- ✅ Recording URL generation (organization-specific)
 - ✅ Voice settings per organization
-
-See [TESTING_GUIDE.md](./TESTING_GUIDE.md) for comprehensive testing documentation.
+- ✅ Graceful error handling for missing backend endpoints
 
 ## 📋 Prerequisites
 

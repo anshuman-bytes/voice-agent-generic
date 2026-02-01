@@ -5,14 +5,14 @@ import time
 import logging
 import os
 from typing import Dict, Any, Optional
-from customer_context import identify_org_from_room, load_org_config
+from customer_context import identify_customer_from_room, load_customer_config
 
 logger = logging.getLogger("smiledesk-agent")
 
 
 class ConfigCache:
     """
-    TTL-based cache for organization configurations.
+    TTL-based cache for customer configurations.
     Reduces backend API calls and improves performance.
     """
     def __init__(self, ttl_seconds: int = 300):
@@ -27,54 +27,54 @@ class ConfigCache:
         self.ttl_seconds = ttl_seconds
         logger.info(f"ConfigCache initialized with TTL: {ttl_seconds}s")
     
-    def get(self, org_id: str) -> Optional[Dict[str, Any]]:
+    def get(self, customer_id: str) -> Optional[Dict[str, Any]]:
         """
         Get cached config if not expired.
         
         Args:
-            org_id: Organization identifier
+            customer_id: Customer identifier
             
         Returns:
             Cached config dict or None if expired/not found
         """
-        if org_id not in self._cache:
+        if customer_id not in self._cache:
             return None
         
         # Check TTL
-        age = time.time() - self._timestamps[org_id]
+        age = time.time() - self._timestamps[customer_id]
         if age > self.ttl_seconds:
             # Expired - remove from cache
-            logger.info(f"Cache expired for {org_id} (age: {age:.1f}s)")
-            del self._cache[org_id]
-            del self._timestamps[org_id]
+            logger.info(f"Cache expired for {customer_id} (age: {age:.1f}s)")
+            del self._cache[customer_id]
+            del self._timestamps[customer_id]
             return None
         
-        logger.info(f"Cache hit for {org_id} (age: {age:.1f}s)")
-        return self._cache[org_id]
+        logger.info(f"Cache hit for {customer_id} (age: {age:.1f}s)")
+        return self._cache[customer_id]
     
-    def set(self, org_id: str, config: Dict[str, Any]):
+    def set(self, customer_id: str, config: Dict[str, Any]):
         """
         Cache config with current timestamp.
         
         Args:
-            org_id: Organization identifier
+            customer_id: Customer identifier
             config: Configuration dictionary to cache
         """
-        self._cache[org_id] = config
-        self._timestamps[org_id] = time.time()
-        logger.info(f"Config cached for {org_id}")
+        self._cache[customer_id] = config
+        self._timestamps[customer_id] = time.time()
+        logger.info(f"Config cached for {customer_id}")
     
-    def clear(self, org_id: Optional[str] = None):
+    def clear(self, customer_id: Optional[str] = None):
         """
-        Clear cache for specific organization or all.
+        Clear cache for specific customer or all.
         
         Args:
-            org_id: Specific organization to clear, or None for all
+            customer_id: Specific customer to clear, or None for all
         """
-        if org_id:
-            self._cache.pop(org_id, None)
-            self._timestamps.pop(org_id, None)
-            logger.info(f"Cache cleared for {org_id}")
+        if customer_id:
+            self._cache.pop(customer_id, None)
+            self._timestamps.pop(customer_id, None)
+            logger.info(f"Cache cleared for {customer_id}")
         else:
             self._cache.clear()
             self._timestamps.clear()
@@ -83,10 +83,8 @@ class ConfigCache:
     def get_stats(self) -> Dict[str, Any]:
         """Get cache statistics."""
         return {
-            "cached_organizations": len(self._cache),
-            "org_ids": list(self._cache.keys()),
-            "customer_ids": list(self._cache.keys()),  # Backward compatibility
-            "cached_customers": len(self._cache),  # Backward compatibility
+            "cached_customers": len(self._cache),
+            "customer_ids": list(self._cache.keys()),
             "ttl_seconds": self.ttl_seconds
         }
 
@@ -97,52 +95,52 @@ _config_cache = ConfigCache(ttl_seconds=int(os.getenv('CONFIG_CACHE_TTL', '300')
 
 class AgentFactory:
     """
-    Factory for creating agent sessions with organization-specific configurations.
+    Factory for creating agent sessions with customer-specific configurations.
     Implements caching to reduce backend API calls.
     """
     
     @staticmethod
     async def create_agent(session_metadata):
         """
-        Create agent session with organization config (cached or fetched).
+        Create agent session with customer config (cached or fetched).
         
         Args:
             session_metadata: Dict with 'room_name' and 'phone'
             
         Returns:
-            AgentSession with org_id and config
+            AgentSession with customer_id and config
         """
         room_name = session_metadata.get('room_name')
         phone = session_metadata.get('phone')
         
-        # Step 1: Identify organization
-        org_id = await identify_org_from_room(room_name, phone)
-        logger.info(f"Creating agent for organization: {org_id}")
+        # Step 1: Identify customer
+        customer_id = await identify_customer_from_room(room_name, phone)
+        logger.info(f"Creating agent for customer: {customer_id}")
         
         # Step 2: Try cache first
-        org_config = _config_cache.get(org_id)
+        customer_config = _config_cache.get(customer_id)
         
-        if org_config is None:
+        if customer_config is None:
             # Cache miss - fetch from backend API
-            logger.info(f"Cache miss for {org_id}, fetching from backend API")
-            org_config = await load_org_config(org_id)
+            logger.info(f"Cache miss for {customer_id}, fetching from backend API")
+            customer_config = await load_customer_config(customer_id)
             
             # Cache the fetched config
-            _config_cache.set(org_id, org_config)
-            logger.info(f"Config fetched and cached for {org_id}")
+            _config_cache.set(customer_id, customer_config)
+            logger.info(f"Config fetched and cached for {customer_id}")
         
         # Step 3: Return agent session with config
-        return AgentSession(org_id, org_config)
+        return AgentSession(customer_id, customer_config)
     
     @staticmethod
-    def clear_cache(org_id: Optional[str] = None):
+    def clear_cache(customer_id: Optional[str] = None):
         """
-        Clear config cache for specific organization or all.
+        Clear config cache for specific customer or all.
         
         Args:
-            org_id: Organization to clear, or None for all
+            customer_id: Customer to clear, or None for all
         """
-        _config_cache.clear(org_id)
+        _config_cache.clear(customer_id)
     
     @staticmethod
     def get_cache_stats() -> Dict[str, Any]:
@@ -152,13 +150,9 @@ class AgentFactory:
 
 class AgentSession:
     """
-    Agent session object containing organization configuration.
-    
-    Maintains backward compatibility by also exposing customer_id as an alias.
+    Agent session object containing customer configuration.
     """
-    def __init__(self, org_id: str, config: Dict[str, Any]):
-        self.org_id = org_id
-        self.organization_id = org_id  # Alias for clarity
-        self.customer_id = org_id  # Backward compatibility alias
+    def __init__(self, customer_id, config):
+        self.customer_id = customer_id
         self.config = config
         # You can add more fields as needed, e.g. prompts, storage, etc.

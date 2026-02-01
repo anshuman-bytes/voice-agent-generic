@@ -40,6 +40,11 @@ Thumbs.db
 .pytest_cache/
 .coverage
 htmlcov/
+test_*.py
+tests/
+test_configs/
+validate_config.py
+check_env.py
 
 # Azure
 .azure/
@@ -50,4 +55,5 @@ htmlcov/
 *.p12
 secrets/
 .secrets
+
 

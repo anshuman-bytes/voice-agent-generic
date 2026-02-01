@@ -27,7 +27,6 @@ def get_slack_message_config(
     turns_tts_list,
     call_duration,
     transcription,
-    customer_config=None,  # Backward compatibility alias for org_config
     org_config=None,  # Organization configuration parameter for multi-tenant support
 ) -> dict:
     """Get the config for the slack message."""
@@ -35,12 +34,10 @@ def get_slack_message_config(
         summary = usage_collector.get_summary()
         
         # Use organization-specific recording URL and name
-        # Support both org_config and customer_config for backward compatibility
-        config = org_config or customer_config
-        if config:
-            from customer_context import get_recording_url, get_organization_name, get_customer_name
-            recording_url = get_recording_url(config, room_name)
-            organization_name = get_organization_name(config) or get_customer_name(config)  # Backward compatibility
+        if org_config:
+            from customer_context import get_recording_url, get_organization_name
+            recording_url = get_recording_url(org_config, room_name)
+            organization_name = get_organization_name(org_config)
         else:
             # Organization config is required for multi-tenant support
             logger.error("Organization config is required but not provided for Slack notification")

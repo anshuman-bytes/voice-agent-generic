@@ -21,9 +21,7 @@ logger = logging.getLogger("smiledesk-agent")
 
 # Backend API configuration
 BACKEND_API = os.getenv("BACKEND_API", "http://localhost:8000")
-BACKEND_API_TOKEN = os.getenv("BACKEND_API_TOKEN", "")
-# Backward compatibility: support both DEFAULT_ORG_ID and DEFAULT_CUSTOMER_ID
-DEFAULT_ORG_ID = os.getenv("DEFAULT_ORG_ID") or os.getenv("DEFAULT_ORGANIZATION_ID") or os.getenv("DEFAULT_CUSTOMER_ID", "westbury")
+INTERNAL_API_KEY = os.getenv("INTERNAL_API_KEY", "")
 
 # API timeout configuration (in seconds)
 API_TIMEOUT = int(os.getenv("API_TIMEOUT", "10"))
@@ -42,39 +40,54 @@ async def identify_org_from_room(
     """
     Identify organization from room name.
     
-    Priority:
-    1. Extract from room name prefix (e.g., "westbury-smiledesk-agent-123" -> "westbury")
-    2. Default to DEFAULT_ORG_ID environment variable
+    MULTI-TENANT: Organization MUST be identifiable from room name.
+    No fallback to default org - this ensures proper multi-tenant isolation.
     
-    Note: The /customer/identify endpoint no longer exists in the new API structure.
-    Organization identification is done via room name parsing only.
+    Room Naming Convention:
+    - Format: {org_slug}-{identifier}
+    - Examples: "westbury-call-12345", "dental-clinic-session-xyz"
     
     Args:
-        room_name: LiveKit room name
-        phone: Optional phone number from SIP attributes (not used in new API, kept for compatibility)
+        room_name: LiveKit room name (must follow format: {org_slug}-{identifier})
+        phone: Optional phone number from SIP attributes (not used, kept for compatibility)
     
     Returns:
-        org_id string
+        org_id string (organization slug)
+    
+    Raises:
+        ValueError: If organization cannot be identified from room name
     """
     org_id = None
     
-    # Method 1: Try to extract from room name prefix
+    # Extract organization slug from room name prefix
     if room_name:
-        # Room names are typically formatted as: {org_id}-smiledesk-agent-{timestamp}
-        # or: {org_id}-{something}-{timestamp}
+        # Room names must be formatted as: {org_slug}-{identifier}
+        # Examples: "westbury-call-12345", "dental-clinic-session-abc"
         parts = room_name.lower().split("-")
-        if len(parts) >= 1:
+        if len(parts) >= 2:  # Must have at least org_slug and identifier
             potential_org_id = parts[0]
-            # Common prefixes that indicate a valid org_id pattern
-            # Skip if it looks like a generic prefix
-            if potential_org_id not in ["room", "call", "test", "dev", "prod", "smiledesk"]:
+            # Skip generic/system prefixes that are not valid org slugs
+            if potential_org_id not in ["room", "call", "test", "dev", "prod", "smiledesk", "livekit"]:
                 org_id = potential_org_id
-                logger.info(f"Extracted org_id from room name prefix: {org_id}")
+                logger.info(f"✓ Identified organization from room name: '{org_id}' (room: '{room_name}')")
     
-    # Method 2: Fall back to default
+    # STRICT: No fallback - organization must be identifiable
     if not org_id:
-        org_id = DEFAULT_ORG_ID
-        logger.info(f"Using default org_id: {org_id}")
+        error_msg = (
+            f"Unable to identify organization from room name: '{room_name}'\n"
+            f"Room names MUST follow the format: {{org_slug}}-{{identifier}}\n"
+            f"Examples:\n"
+            f"  ✓ 'westbury-call-12345'\n"
+            f"  ✓ 'dental-clinic-call-xyz'\n"
+            f"  ✓ 'smithdental-session-abc'\n"
+            f"  ✗ 'call-12345' (missing org slug)\n"
+            f"  ✗ 'random-name' (ambiguous)\n"
+            f"\n"
+            f"For multi-tenant systems, each organization must be explicitly identified.\n"
+            f"Configure your LiveKit SIP trunk or room creation to include the org slug."
+        )
+        logger.error(error_msg)
+        raise ValueError(error_msg)
     
     return org_id
 
@@ -84,8 +97,11 @@ async def load_org_config(org_id: str) -> Dict[str, Any]:
     Load complete organization configuration from backend API.
     
     This loads configuration from multiple endpoints:
-    - GET /organization (BE-030): Organization details (name, address, contact, etc.)
-    - GET /ai-receptionist/config (BE-034): AI receptionist configuration (system prompt, voice, etc.)
+    - GET /api/v1/organizations/me: Organization details (name, address, contact, opening hours, etc.)
+    - GET /api/v1/receptionist: AI receptionist configuration (agent name, voice, greeting, etc.)
+    
+    Note: Backend requires JWT authentication. The BACKEND_API_TOKEN should be a valid JWT token
+    for a service account or internal API key support should be added to the backend.
     
     Args:
         org_id: Organization identifier (e.g., 'westbury')
@@ -102,15 +118,15 @@ async def load_org_config(org_id: str) -> Dict[str, Any]:
         raise ValueError("org_id cannot be empty")
     
     timeout = aiohttp.ClientTimeout(total=API_TIMEOUT)
-    headers = {}
-    if BACKEND_API_TOKEN:
-        headers["Authorization"] = f"Bearer {BACKEND_API_TOKEN}"
-    # Add organization ID header (backend will use this to identify the organization)
-    headers["X-Organization-ID"] = org_id
     
-    # URLs for the new API endpoints
-    org_url = f"{BACKEND_API}/organization"  # BE-030
-    ai_config_url = f"{BACKEND_API}/ai-receptionist/config"  # BE-034
+    # Use the internal config endpoint
+    # This single endpoint returns both organization and AI receptionist config
+    config_url = f"{BACKEND_API}/internal/{org_id}/config"
+    
+    # Internal endpoints require X-Internal-API-Key header for service-to-service auth
+    internal_headers = {}
+    if INTERNAL_API_KEY:
+        internal_headers["X-Internal-API-Key"] = INTERNAL_API_KEY
     
     config = {}
     last_exception = None
@@ -119,56 +135,45 @@ async def load_org_config(org_id: str) -> Dict[str, Any]:
     for attempt in range(API_RETRY_MAX_ATTEMPTS):
         try:
             async with aiohttp.ClientSession(timeout=timeout) as session:
-                # Step 1: Get organization details
-                async with session.get(org_url, headers=headers) as org_response:
+                # Get complete configuration from internal endpoint (single call)
+                async with session.get(config_url, headers=internal_headers) as org_response:
                     if org_response.status == 200:
-                        org_data = await org_response.json()
-                        # Merge organization data into config
-                        config.update(org_data)
-                        # Store org_id in config for backward compatibility
-                        config["org_id"] = org_id
+                        config_data = await org_response.json()
+                        # Internal config endpoint returns: {org_id, org_slug, name, phone, timezone, opening_hours, ai_receptionist}
+                        
+                        # Store organization details
+                        config["org_id"] = config_data.get("org_id", org_id)
                         config["organization_id"] = org_id
-                        # For backward compatibility, also store as customer_id
-                        config["customer_id"] = org_id
-                        logger.info(f"Loaded organization details for: {org_id}")
+                        config["org_slug"] = config_data.get("org_slug", org_id)
+                        config["name"] = config_data.get("name", "Unknown Practice")
+                        config["phone"] = config_data.get("phone")
+                        config["timezone"] = config_data.get("timezone", "Europe/London")
+                        config["opening_hours"] = config_data.get("opening_hours", {})
+                        
+                        logger.info(f"✓ Loaded organization details for: {org_id} ({config.get('name', 'Unknown')})")
+                        
+                        # Store AI receptionist config
+                        ai_data = config_data.get("ai_receptionist", {})
+                        config["ai_receptionist"] = ai_data
+                        config["agent_name"] = ai_data.get("agent_name", "Sophia")
+                        config["voice"] = ai_data.get("voice", "alloy")
+                        config["default_greeting"] = ai_data.get("greeting", "")
+                        config["bookable_services"] = ai_data.get("bookable_services", [])
+                        config["call_handling"] = ai_data.get("call_handling", {})
+                        config["system_prompt"] = ""  # Not provided by internal endpoint yet
+                        
+                        logger.info(f"✓ Loaded AI receptionist config: agent={config['agent_name']}, voice={config['voice']}")
                     elif org_response.status == 404:
-                        logger.error(f"Organization '{org_id}' not found in backend")
+                        logger.error(f"Organization '{org_id}' not found in backend (404)")
                         raise ValueError(f"Organization '{org_id}' not found")
                     else:
                         error_text = await org_response.text()
-                        logger.warning(f"Failed to load organization config: {org_response.status} - {error_text} (attempt {attempt + 1}/{API_RETRY_MAX_ATTEMPTS})")
+                        logger.warning(f"Failed to load configuration: {org_response.status} - {error_text} (attempt {attempt + 1}/{API_RETRY_MAX_ATTEMPTS})")
                         if attempt < API_RETRY_MAX_ATTEMPTS - 1:
                             delay = API_RETRY_INITIAL_DELAY * (2 ** attempt)
                             await asyncio.sleep(delay)
                         else:
-                            raise Exception(f"Failed to load organization config: {org_response.status}")
-                
-                # Step 2: Get AI receptionist configuration
-                async with session.get(ai_config_url, headers=headers) as ai_response:
-                    if ai_response.status == 200:
-                        ai_data = await ai_response.json()
-                        # Store AI config in nested structure for clarity
-                        config["ai_receptionist"] = ai_data
-                        # Extract system prompt to top level for easy access
-                        config["system_prompt"] = ai_data.get("system_prompt", "")
-                        # Extract voice config to top level for easy access
-                        config["voice"] = ai_data.get("voice", {})
-                        # Extract agent name
-                        config["agent_name"] = ai_data.get("agent_name", "Emma")
-                        # Extract greeting if available
-                        if "greeting" in ai_data:
-                            config["greeting"] = ai_data.get("greeting")
-                        logger.info(f"Loaded AI receptionist config for: {org_id}")
-                    else:
-                        logger.warning(f"Failed to load AI receptionist config: {ai_response.status} (attempt {attempt + 1}/{API_RETRY_MAX_ATTEMPTS})")
-                        # AI config failure is not critical, continue with org config only
-                        if ai_response.status == 404:
-                            logger.warning("AI receptionist config not found, using defaults")
-                            config["system_prompt"] = ""
-                            config["ai_receptionist"] = {}
-                        elif attempt < API_RETRY_MAX_ATTEMPTS - 1:
-                            delay = API_RETRY_INITIAL_DELAY * (2 ** attempt)
-                            await asyncio.sleep(delay)
+                            raise Exception(f"Failed to load configuration after {API_RETRY_MAX_ATTEMPTS} attempts: {org_response.status}")
                 
                 # If we got here, we have at least organization config
                 if config:
@@ -199,7 +204,7 @@ async def get_system_prompt_from_api(org_id: str) -> str:
     """
     Get system prompt for an organization from the backend API.
     
-    Uses GET /ai-receptionist/config endpoint (BE-034).
+    Uses GET /api/v1/receptionist endpoint.
     
     Args:
         org_id: Organization identifier
@@ -212,12 +217,13 @@ async def get_system_prompt_from_api(org_id: str) -> str:
         return ""
     
     timeout = aiohttp.ClientTimeout(total=API_TIMEOUT)
-    headers = {}
-    if BACKEND_API_TOKEN:
-        headers["Authorization"] = f"Bearer {BACKEND_API_TOKEN}"
-    headers["X-Organization-ID"] = org_id
     
-    url = f"{BACKEND_API}/ai-receptionist/config"  # BE-034
+    # Use internal config endpoint instead
+    url = f"{BACKEND_API}/internal/{org_id}/config"
+    
+    headers = {}
+    if INTERNAL_API_KEY:
+        headers["X-Internal-API-Key"] = INTERNAL_API_KEY
     last_exception = None
     
     # Retry logic with exponential backoff
@@ -267,8 +273,8 @@ def get_recording_url(org_config: Dict[str, Any], room_name: str) -> str:
     """
     azure_config = org_config.get("azure_storage", {})
     container = azure_config.get("container", DEFAULT_AZURE_CONTAINER)
-    # Support both org_id and customer_id for backward compatibility
-    org_id = org_config.get("org_id") or org_config.get("organization_id") or org_config.get("customer_id", "default")
+    # Get organization ID from config
+    org_id = org_config.get("org_id") or org_config.get("organization_id", "default")
     folder = azure_config.get("folder", org_id)
     
     return f"{DEFAULT_AZURE_BASE_URL}/{container}/{folder}/{room_name}.ogg"
@@ -349,8 +355,8 @@ def get_organization_name(org_config: Dict[str, Any]) -> str:
     Returns:
         Organization name string
     """
-    # Support multiple possible structures
-    org = org_config.get("organization", {}) or org_config.get("customer", {})
+    # Get organization name from config
+    org = org_config.get("organization", {})
     if isinstance(org, dict):
         return org.get("name", "Dental Practice")
     return org_config.get("name", "Dental Practice")
@@ -366,8 +372,8 @@ def get_organization_address(org_config: Dict[str, Any]) -> str:
     Returns:
         Formatted address string
     """
-    # Support multiple possible structures
-    org = org_config.get("organization", {}) or org_config.get("customer", {})
+    # Get address from organization config
+    org = org_config.get("organization", {})
     if isinstance(org, dict):
         address = org.get("address", {})
     else:
@@ -408,8 +414,6 @@ class OrganizationContext:
     This class provides easy access to all organization-specific configuration
     and can be passed to function tools.
     
-    Note: This class maintains backward compatibility by also exposing
-    customer_id as an alias for org_id.
     """
     
     def __init__(self, org_id: str, config: Dict[str, Any]):
@@ -421,8 +425,7 @@ class OrganizationContext:
             config: Full organization configuration from load_org_config()
         """
         self.org_id = org_id
-        self.organization_id = org_id  # Alias for clarity
-        self.customer_id = org_id  # Backward compatibility alias
+        self.organization_id = org_id
         self.config = config
         self._consultation_mapping = None
     
@@ -469,10 +472,10 @@ class OrganizationContext:
         return get_all_doctor_ids(self.config)
     
     def get_api_headers(self) -> Dict[str, str]:
-        """Get headers for API requests including org_id."""
-        headers = {"X-Organization-ID": self.org_id}
-        if BACKEND_API_TOKEN:
-            headers["Authorization"] = f"Bearer {BACKEND_API_TOKEN}"
+        """Get headers for internal API requests."""
+        headers = {}
+        if INTERNAL_API_KEY:
+            headers["X-Internal-API-Key"] = INTERNAL_API_KEY
         return headers
     
     def to_dict(self) -> Dict[str, Any]:
@@ -480,17 +483,10 @@ class OrganizationContext:
         return {
             "org_id": self.org_id,
             "organization_id": self.organization_id,
-            "customer_id": self.customer_id,  # Backward compatibility
             "name": self.name,
             "agent_name": self.agent_name,
             "consultation_types": self.consultation_types,
         }
-
-
-# Backward compatibility aliases
-CustomerContext = OrganizationContext  # Alias for backward compatibility
-get_customer_name = get_organization_name  # Alias for backward compatibility
-get_customer_address = get_organization_address  # Alias for backward compatibility
 
 
 async def create_organization_context(room_name: str, phone: Optional[str] = None) -> OrganizationContext:
@@ -511,5 +507,42 @@ async def create_organization_context(room_name: str, phone: Optional[str] = Non
     return OrganizationContext(org_id, config)
 
 
-# Backward compatibility alias
-create_customer_context = create_organization_context
+# ============= Alias Functions for Backward Compatibility =============
+
+async def identify_customer_from_room(room_name: str, phone: Optional[str] = None) -> str:
+    """
+    Alias for identify_org_from_room().
+    
+    Maintains compatibility with agent_factory.py which uses 'customer_id' terminology.
+    In this system, customer_id and org_id are the same thing.
+    
+    MULTI-TENANT: Organization must be identifiable from room name.
+    No default fallback - ensures proper isolation between organizations.
+    
+    Args:
+        room_name: LiveKit room name (format: {org_slug}-{identifier})
+        phone: Optional phone number from SIP attributes
+    
+    Returns:
+        Organization identifier (same as org_id)
+    
+    Raises:
+        ValueError: If organization cannot be identified
+    """
+    return await identify_org_from_room(room_name, phone)
+
+
+async def load_customer_config(customer_id: str) -> Dict[str, Any]:
+    """
+    Alias for load_org_config().
+    
+    Maintains compatibility with agent_factory.py which uses 'customer_id' terminology.
+    In this system, customer_id and org_id are the same thing.
+    
+    Args:
+        customer_id: Organization identifier (same as org_id)
+    
+    Returns:
+        Organization configuration dictionary
+    """
+    return await load_org_config(customer_id)

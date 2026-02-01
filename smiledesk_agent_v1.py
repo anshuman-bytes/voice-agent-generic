@@ -56,10 +56,8 @@ from agent_core.agent_factory import AgentFactory
 from agent_core.prewarm import prewarm
 from agent_core.request import request
 from customer_context import (
-    OrganizationContext,
-    CustomerContext,  # Backward compatibility alias
-    get_organization_name,
-    get_customer_name,  # Backward compatibility alias
+    CustomerContext,
+    get_customer_name,
     get_recording_url,
     get_consultation_service_mapping,
 )
@@ -69,15 +67,18 @@ logger.setLevel(logging.INFO)
 
 load_dotenv()
 
-BACKEND_API_TOKEN = os.getenv("BACKEND_API_TOKEN")
+INTERNAL_API_KEY = os.getenv("INTERNAL_API_KEY", "")
+
+# Global session variable
+session = None
 
 patient_types = Literal["new", "existing"]
 booking_types = Literal["private", "nhs"]
 request_types = Literal["appointment_booking", "enquiry"]
 
 # Note: consultation_service_mapping, consultation_types, service_ids, and preferred_doctor_ids
-# are now loaded dynamically from org_config instead of being hardcoded
-# This allows multi-tenant support where each organization can have their own consultation types and doctors
+# are now loaded dynamically from customer_config instead of being hardcoded
+# This allows multi-tenant support where each customer can have their own consultation types and doctors
 
 consultation_types = Literal[
     "general_consultation",
@@ -118,8 +119,8 @@ class UserData:
     session_id: Optional[str] = None
     agent_session: Optional[object] = None  # Store the AgentSession instance
     system_prompt: Optional[str] = None
-    organization_context: Optional[object] = None  # Store OrganizationContext instance for multi-tenant support
-    customer_context: Optional[object] = None  # Backward compatibility alias for organization_context
+    customer_context: Optional[object] = None  # Store CustomerContext instance for multi-tenant support
+    call_outcome: Optional[str] = None  # Track call outcome: "booked", "callback_requested", "no_slots", "enquiry_only", etc.
     call_outcome: Optional[str] = None  # Track call outcome: "booked", "callback_requested", "no_slots", "enquiry_only", "hung_up"
 
     def __str__(self) -> str:
@@ -154,30 +155,46 @@ async def register_callback_request(
     context: RunContext_T,
 ) -> str:
     userdata = context.userdata
-    endpoint = f"{os.getenv('BACKEND_API')}/register-other-requests"
-    headers = {"Authorization": f"Bearer {BACKEND_API_TOKEN}"}
+    BACKEND_API = os.getenv("BACKEND_API", "http://localhost:8000")
+    # Use internal endpoint with API key authentication
+    org_slug = userdata.customer_context.org_id
+    endpoint = f"{BACKEND_API}/internal/{org_slug}/enquiries"
+    headers = {}
+    if INTERNAL_API_KEY:
+        headers["X-Internal-API-Key"] = INTERNAL_API_KEY
 
-    # Use organization-specific recording URL from organization_context
-    org_context = userdata.organization_context or userdata.customer_context  # Backward compatibility
-    recording_url = get_recording_url(org_context.config, userdata.room_name)
+    # Use customer-specific recording URL from customer_context
+    recording_url = get_recording_url(userdata.customer_context.config, userdata.room_name)
 
+    # Match backend EnquiryCreate model
     data = {
-        "phone": userdata.patient_phone,
-        "request_type": "callback_request",
-        "recording_url": recording_url,
-        "session_id": userdata.session_id or None,
-        "message": "AUTOMATICALLY_GENERATED_MESSAGE: No slots available",
+        "caller": {
+            "phone": userdata.patient_phone or userdata.original_phone_number,
+            "name": f"{userdata.patient_first_name or ''} {userdata.patient_last_name or ''}".strip() or None,
+            "email": userdata.patient_email or None,
+            "patient_id": userdata.patient_id or None,
+        },
+        "enquiry_type": "callback",
+        "subject": "Callback Request - No Slots Available",
+        "message": "Patient requested callback. No appointment slots were available.",
+        "priority": "medium",
+        "call_id": userdata.session_id or None,
+        "preferred_callback_time": None,
     }
-    response = requests.post(endpoint, json=data, headers=headers)
-    logger.info(f"response: {response.json()}")
+    
+    try:
+        response = requests.post(endpoint, json=data, headers=headers, timeout=10)
+        response.raise_for_status()
+        logger.info(f"Callback registered: {response.json()}")
+    except requests.exceptions.RequestException as e:
+        logger.error(f"Error registering callback: {e}")
+        # Continue anyway - better to complete call than fail
     
     # Auto-set outcome to "no_slots"
     userdata.call_outcome = "no_slots"
     logger.info("Call outcome: no_slots (auto-registered callback)")
     
-    # Set outcome - no slots available, callback registered
-    userdata.call_outcome = "no_slots"
-    logger.info("Call outcome: no_slots")
+    return "callback registered"
 
 
 @function_tool()
@@ -190,11 +207,10 @@ async def end_call(
     userdata = context.userdata
     try:
         if userdata.agent_session:
-            # Use organization-specific practice name
-            org_context = userdata.organization_context or userdata.customer_context  # Backward compatibility
-            org_name = get_organization_name(org_context.config)
+            # Use customer-specific practice name
+            customer_name = get_customer_name(userdata.customer_context.config)
             await userdata.agent_session.say(
-                f"Thank you for calling {org_name}. Have a great day!"
+                f"Thank you for calling {customer_name}. Have a great day!"
             )
         job_ctx = get_job_context()
         await job_ctx.api.room.delete_room(
@@ -237,12 +253,11 @@ async def update_preferred_doctor_with_name_and_id(
     """Call this tool when you need to update the preferred doctor id"""
     userdata = context.userdata
     
-    # Validate doctor ID against organization's available doctors (optional validation)
-    # Skip validation if organization_context is not available or if it's ANY-PROVIDER
-    org_context = userdata.organization_context or userdata.customer_context  # Backward compatibility
-    if org_context and preferred_doctor_id != "ANY-PROVIDER":
+    # Validate doctor ID against customer's available doctors (optional validation)
+    # Skip validation if customer_context is not available or if it's ANY-PROVIDER
+    if userdata.customer_context and preferred_doctor_id != "ANY-PROVIDER":
         from customer_context import get_all_doctor_ids
-        all_doctor_ids = get_all_doctor_ids(org_context.config)
+        all_doctor_ids = get_all_doctor_ids(userdata.customer_context.config)
         if all_doctor_ids and preferred_doctor_id not in all_doctor_ids:
             logger.warning(f"Doctor ID {preferred_doctor_id} not found in customer config, but proceeding anyway")
     
@@ -409,22 +424,39 @@ async def handle_callback_request_and_forward_message_to_team(
     """
     userdata = context.userdata
 
-    endpoint = f"{os.getenv('BACKEND_API')}/register-other-requests"
-    headers = {"Authorization": f"Bearer {BACKEND_API_TOKEN}"}
+    BACKEND_API = os.getenv("BACKEND_API", "http://localhost:8000")
+    # Use internal endpoint with API key authentication
+    org_slug = userdata.customer_context.org_id
+    endpoint = f"{BACKEND_API}/internal/{org_slug}/enquiries"
+    headers = {}
+    if INTERNAL_API_KEY:
+        headers["X-Internal-API-Key"] = INTERNAL_API_KEY
 
-    # Use organization-specific recording URL
-    org_context = userdata.organization_context or userdata.customer_context  # Backward compatibility
-    recording_url = get_recording_url(org_context.config, userdata.room_name)
+    # Use customer-specific recording URL
+    recording_url = get_recording_url(userdata.customer_context.config, userdata.room_name)
 
+    # Match backend EnquiryCreate model
     data = {
-        "phone": userdata.patient_phone or userdata.original_phone_number,
-        "request_type": "callback_request",
-        "recording_url": recording_url,
-        "session_id": userdata.session_id or None,
+        "caller": {
+            "phone": userdata.patient_phone or userdata.original_phone_number,
+            "name": f"{userdata.patient_first_name or ''} {userdata.patient_last_name or ''}".strip() or None,
+            "email": userdata.patient_email or None,
+            "patient_id": userdata.patient_id or None,
+        },
+        "enquiry_type": "callback",
+        "subject": "Message from Patient",
         "message": message or "No message provided",
+        "priority": "medium",
+        "call_id": userdata.session_id or None,
+        "preferred_callback_time": None,
     }
-    response = requests.post(endpoint, json=data, headers=headers)
-    logger.info(f"response: {response.json()}")
+    
+    try:
+        response = requests.post(endpoint, json=data, headers=headers, timeout=10)
+        response.raise_for_status()
+        logger.info(f"Message forwarded: {response.json()}")
+    except requests.exceptions.RequestException as e:
+        logger.error(f"Error forwarding message: {e}")
     
     # Set outcome - callback requested
     userdata.call_outcome = "callback_requested"
@@ -551,20 +583,29 @@ async def get_appointment_availability(
         userdata.is_in_get_appointment_availability_tool_call = False
         return "Can you please provide the problem you are facing?"
 
-    BACKEND_API = os.getenv("BACKEND_API")
-    api_url = f"{BACKEND_API}/availability/{userdata.service_id}/{userdata.patient_type}/{userdata.preferred_doctor_id}"
-    headers = {"Authorization": f"Bearer {BACKEND_API_TOKEN}"}
+    BACKEND_API = os.getenv("BACKEND_API", "http://localhost:8000")
+    # Use internal endpoint with API key authentication
+    org_slug = userdata.customer_context.org_id
+    params = {
+        "service_name": userdata.consultation_type,  # Backend expects service_name, not service_id
+        # patient_type not used by internal endpoint
+    }
+    if userdata.preferred_doctor_id:
+        params["provider_id"] = userdata.preferred_doctor_id
+        
+    api_url = f"{BACKEND_API}/internal/{org_slug}/availability"
+    headers = {}
+    if INTERNAL_API_KEY:
+        headers["X-Internal-API-Key"] = INTERNAL_API_KEY
     try:
-        response = requests.get(api_url, headers=headers)
+        response = requests.get(api_url, headers=headers, params=params, timeout=10)
         response.raise_for_status()
         json_data = response.json()
 
-        # Format the data in a more LLM-friendly structure
-        availability = json_data.get("availability", {})
-        slot_duration = availability.get("slot_duration_minutes", 0)
-        available_slots = availability.get("available_slots", [])
+        # Backend returns AvailabilityResponse with slots array
+        available_slots = json_data.get("slots", [])
 
-        if "No slots available" in available_slots:
+        if not available_slots or len(available_slots) == 0:
             userdata.is_in_get_appointment_availability_tool_call = False
             try:
                 await register_callback_request(context)
@@ -579,17 +620,22 @@ async def get_appointment_availability(
         # Group slots by date for better readability
         slots_by_date = {}
         for slot in available_slots:
-            date = slot["date"]
-            if date not in slots_by_date:
-                slots_by_date[date] = []
-            slots_by_date[date].append(
-                {"slot_id": slot["hash_id"], "time": slot["start"]}
-            )
+            slot_date = slot.get("date")
+            slot_time = slot.get("start_time")
+            slot_provider = slot.get("provider_name", "Available")
+            
+            if slot_date not in slots_by_date:
+                slots_by_date[slot_date] = []
+            slots_by_date[slot_date].append({
+                "time": slot_time,
+                "provider": slot_provider,
+                "end_time": slot.get("end_time")
+            })
 
         # Create LLM-friendly YAML structure
         formatted_data = {
             "appointment_availability": {
-                "slot_duration_minutes": slot_duration,
+                "service": json_data.get("service_name", userdata.consultation_type),
                 "available_dates_and_times": slots_by_date,
             }
         }
@@ -611,8 +657,14 @@ async def get_appointment_availability(
         """
     except requests.exceptions.RequestException as e:
         logger.error(f"Error getting appointment availability: {e}")
+        # Backend endpoint may not be implemented yet - offer callback
+        logger.warning("Backend availability endpoint may not be implemented yet - offering callback")
+        try:
+            await register_callback_request(context)
+        except Exception as callback_err:
+            logger.error(f"Error registering callback: {callback_err}")
         userdata.is_in_get_appointment_availability_tool_call = False
-        return f"Error getting appointment availability: {e}"
+        return "I'm unable to check availability right now. I've registered your request and our team will call you back to schedule an appointment."
 
 
 @function_tool()
@@ -656,9 +708,8 @@ async def update_consultation_type(
     userdata.consultation_type = consultation_type
     logger.info(f"consultation_type: {consultation_type}")
 
-    # Get consultation mapping from organization config dynamically
-    org_context = userdata.organization_context or userdata.customer_context  # Backward compatibility
-    consultation_mapping = get_consultation_service_mapping(org_context.config)
+    # Get consultation mapping from customer config dynamically
+    consultation_mapping = get_consultation_service_mapping(userdata.customer_context.config)
     
     if consultation_type in consultation_mapping:
         service_id = consultation_mapping[consultation_type]
@@ -703,51 +754,77 @@ async def book_appointment(
         userdata.is_in_booking_tool_call = False
         return "Please provide the consultation type first."
 
-    BACKEND_API = os.getenv("BACKEND_API")
-    api_url = f"{BACKEND_API}/book-appointment"
-    headers = {"Authorization": f"Bearer {BACKEND_API_TOKEN}"}
+    BACKEND_API = os.getenv("BACKEND_API", "http://localhost:8000")
+    # Use internal endpoint with API key authentication
+    org_slug = userdata.customer_context.org_id
+    api_url = f"{BACKEND_API}/internal/{org_slug}/bookings"
+    headers = {}
+    if INTERNAL_API_KEY:
+        headers["X-Internal-API-Key"] = INTERNAL_API_KEY
     try:
         # Use customer-specific recording URL
         recording_url = get_recording_url(userdata.customer_context.config, userdata.room_name)
         
+        # Match backend BookingCreate model
         required_data = {
-            "slot_id": userdata.slot_id,
-            "phone": userdata.patient_phone,
-            "original_phone_number": userdata.original_phone_number,
-            "dob": userdata.patient_dob,
-            "first_name": userdata.patient_first_name,
-            "last_name": userdata.patient_last_name,
-            "email": userdata.patient_email or None,
-            "patient_type": userdata.patient_type,
-            "is_nhs": userdata.booking_type == "nhs",
-            "consultation_type": userdata.consultation_type,
-            "consultation_for": userdata.patient_relationship,
-            "service_id": userdata.service_id,
-            "slot_day": userdata.slot_day,
-            "slot_timing": userdata.slot_timing,
-            "patient_id": userdata.patient_id,
-            "request_type": userdata.request_type,
-            "recording_url": recording_url,
-            "doctor_name": userdata.preferred_doctor_name,
-            "doctor_id": userdata.preferred_doctor_id,
+            "patient": {
+                "patient_id": userdata.patient_id,
+                "first_name": userdata.patient_first_name,
+                "last_name": userdata.patient_last_name,
+                "phone": userdata.patient_phone or userdata.original_phone_number,
+                "email": userdata.patient_email,
+                "date_of_birth": userdata.patient_dob,
+                "patient_type": userdata.patient_type or "new",
+            },
+            "slot": {
+                "date": userdata.slot_day,  # Should be in YYYY-MM-DD format
+                "start_time": userdata.slot_timing,  # Should be in HH:MM format
+                "end_time": userdata.slot_timing,  # Backend will calculate from duration
+                "provider_id": userdata.preferred_doctor_id,
+                "provider_name": userdata.preferred_doctor_name,
+            },
+            "service": {
+                "service_id": userdata.service_id,
+                "name": userdata.consultation_type,
+                "duration_minutes": 30,  # Default duration
+            },
+            "source": "ai_receptionist",
+            "call_id": userdata.session_id,
+            "payment_type": "private" if userdata.booking_type == "private" else "nhs",
+            "notes": f"Booking for: {userdata.patient_relationship or 'self'}",
         }
-        response = requests.post(api_url, json=required_data, headers=headers)
+        
+        response = requests.post(api_url, json=required_data, headers=headers, timeout=15)
         response.raise_for_status()
         response_data = response.json()
-        logger.info(f"response_data: {response_data}")
+        logger.info(f"Booking response: {response_data}")
         userdata.is_in_booking_tool_call = False
         
         # Set outcome - appointment successfully booked
         userdata.call_outcome = "booked"
         logger.info("Call outcome: booked")
         
-        return f"""Below is the response from server regarding the booking. Please convey the exact message to the patient without tampering it. basically read it out load the same message.
-        Response:
-        {response_data['message']}"""
+        # Extract message from response
+        if isinstance(response_data, dict):
+            message = response_data.get('message', 'Your appointment has been successfully booked.')
+            booking_ref = response_data.get('booking_reference', '')
+            if booking_ref:
+                message += f" Your booking reference is {booking_ref}."
+        else:
+            message = "Your appointment has been successfully booked."
+            
+        return f"""Below is the response from server regarding the booking. Please convey the exact message to the patient without tampering it.
+        Response: {message}"""
     except requests.exceptions.RequestException as e:
         logger.error(f"Error booking appointment: {e}")
+        # Backend may not have booking endpoint implemented yet
+        logger.warning("Backend booking endpoint may not be fully implemented - registering callback")
+        try:
+            await register_callback_request(context)
+        except Exception as callback_err:
+            logger.error(f"Error registering callback: {callback_err}")
         userdata.is_in_booking_tool_call = False
-        return f"Error booking appointment: {e}"
+        return "I'm unable to complete the booking right now. I've registered your request and our team will call you back to confirm your appointment."
 
 
 class BaseAgent(Agent):
@@ -762,6 +839,7 @@ async def entrypoint(ctx: JobContext):
     call_start_time = time.time()
     chat_ctx_info = ChatContextInfo()
     turn_collector = TurnCollector(call_start_time)
+    global user_id, session
     logger.info(f"room_name: {ctx.room.name}")
 
     # Connect and wait for participant first
@@ -769,29 +847,25 @@ async def entrypoint(ctx: JobContext):
     participant = await ctx.wait_for_participant()
     phone = get_phone(participant)
     if not phone:
-        # Use environment variable for fallback phone, or fail if not configured
-        phone = os.getenv("FALLBACK_TEST_PHONE")
-        if not phone:
-            logger.error("No phone number found and FALLBACK_TEST_PHONE not configured")
-            raise ValueError("Phone number is required for call processing")
-        logger.warning(f"No phone number found, using configured fallback: {phone[:5]}...")
+        phone = "+917093727695"  # Fallback phone for testing
+        logger.warning("No phone number found, using fallback")
 
-    # Use AgentFactory to get organization context/config
+    # Use AgentFactory to get customer context/config
     session_metadata = {"room_name": ctx.room.name, "phone": phone}
     agent_session_obj = await AgentFactory.create_agent(session_metadata)
-    org_id = agent_session_obj.org_id
-    org_config = agent_session_obj.config
+    customer_id = agent_session_obj.customer_id
+    customer_config = agent_session_obj.config
     
-    logger.info(f"Organization identified: {org_id}")
+    logger.info(f"Customer identified: {customer_id}")
 
-    # Get organization-specific configuration
-    system_prompt = org_config.get("system_prompt", "")
-    storage_config = org_config.get("azure_storage", {})
-    org_name = get_organization_name(org_config)
+    # Get customer-specific configuration
+    system_prompt = customer_config.get("system_prompt", "")
+    storage_config = customer_config.get("azure_storage", {})
+    customer_name = get_customer_name(customer_config)
     
-    # Use organization-specific storage path
+    # Use customer-specific storage path
     storage_container = storage_config.get("container", "dental")
-    storage_base_path = storage_config.get("folder", org_id)
+    storage_base_path = storage_config.get("folder", customer_id)
     req = api.RoomCompositeEgressRequest(
         room_name=ctx.room.name,
         audio_only=True,
@@ -851,73 +925,69 @@ async def entrypoint(ctx: JobContext):
     except Exception as e:
         logger.error(f"Error starting room composite egress: {e}")
 
-    # Create user in backend with organization-specific recording URL
-    BACKEND_API = os.getenv("BACKEND_API")
-    api_url = f"{BACKEND_API}/user/create"
-    headers = {"Authorization": f"Bearer {BACKEND_API_TOKEN}"}
+    # TODO: Create user in backend - Old endpoint doesn't exist in new API structure
+    # Update this to use: POST /internal/{org_slug}/patients when implementing
+    # BACKEND_API = os.getenv("BACKEND_API")
+    # api_url = f"{BACKEND_API}/user/create"  # OLD - doesn't exist
+    # headers = {"Authorization": f"Bearer {BACKEND_API_TOKEN}"}
+    logger.info("Skipping user creation - endpoint needs to be updated to /internal/{org}/patients")
     
-    recording_url = get_recording_url(org_config, ctx.room.name)
+    # Commented out old user creation code - update when implementing patient endpoint
+    # recording_url = get_recording_url(customer_config, ctx.room.name)
+    # max_retries_user_creation = 3
+    # retry_delay_user_creation = 1.0
+    # last_exception_user_creation = None
+    # user_id = None
+    #
+    # for attempt in range(max_retries_user_creation):
+    #     try:
+    #         logger.info(
+    #             f"Creating user (attempt {attempt + 1}/{max_retries_user_creation})"
+    #         )
+    #         response = requests.post(
+    #             api_url,
+    #             json={
+    #                 "phone": phone,
+    #                 "session_id": ctx.job.room.sid,
+    #                 "room_name": ctx.room.name,
+    #                 "recording_url": recording_url,
+    #             },
+    #             headers=headers,
+    #         )
+    #         response.raise_for_status()
+    #         response_data = response.json()
+    #         logger.info(f"response_data: {response_data}")
+    #         user_id = response_data["id"]
+    #         logger.info(f"Successfully created user on attempt {attempt + 1}")
+    #         break
+    #     except requests.exceptions.RequestException as e:
+    #         last_exception_user_creation = e
+    #         logger.warning(
+    #             f"Failed to create user on attempt {attempt + 1}/{max_retries_user_creation}: {e}"
+    #         )
+    #
+    #         if attempt < max_retries_user_creation - 1:
+    #             logger.info(f"Retrying in {retry_delay_user_creation} seconds...")
+    #             await asyncio.sleep(retry_delay_user_creation)
+    #         else:
+    #             logger.error(
+    #                 f"Failed to create user after {max_retries_user_creation} attempts. "
+    #                 f"Last error: {last_exception_user_creation}"
+    #             )
+    #
+    # # Use fallback user_id if all retries failed
+    # if not user_id:
+    #     user_id = "683eaa436598529c1fc57978"
+    #     logger.error(f"Using default user_id: {user_id}")
 
-    max_retries_user_creation = 3
-    retry_delay_user_creation = 1.0
-    last_exception_user_creation = None
-    user_id = None
-
-    for attempt in range(max_retries_user_creation):
-        try:
-            logger.info(
-                f"Creating user (attempt {attempt + 1}/{max_retries_user_creation})"
-            )
-            response = requests.post(
-                api_url,
-                json={
-                    "phone": phone,
-                    "session_id": ctx.job.room.sid,
-                    "room_name": ctx.room.name,
-                    "recording_url": recording_url,
-                },
-                headers=headers,
-            )
-            response.raise_for_status()
-            response_data = response.json()
-            logger.info(f"response_data: {response_data}")
-            user_id = response_data["id"]
-            logger.info(f"Successfully created user on attempt {attempt + 1}")
-            break
-        except requests.exceptions.RequestException as e:
-            last_exception_user_creation = e
-            logger.warning(
-                f"Failed to create user on attempt {attempt + 1}/{max_retries_user_creation}: {e}"
-            )
-
-            if attempt < max_retries_user_creation - 1:
-                logger.info(f"Retrying in {retry_delay_user_creation} seconds...")
-                await asyncio.sleep(retry_delay_user_creation)
-            else:
-                logger.error(
-                    f"Failed to create user after {max_retries_user_creation} attempts. "
-                    f"Last error: {last_exception_user_creation}"
-                )
-
-    # Use fallback user_id if all retries failed
-    if not user_id:
-        fallback_user_id = os.getenv("FALLBACK_USER_ID")
-        if fallback_user_id:
-            user_id = fallback_user_id
-            logger.warning(f"Using configured fallback user_id: {user_id}")
-        else:
-            logger.error("Failed to create user and no FALLBACK_USER_ID configured")
-            raise RuntimeError("Unable to create user and no fallback configured")
-
-    # Create UserData with organization context
+    # Create UserData with customer context
     userdata = UserData()
     userdata.original_phone_number = phone
     if check_if_phone_number_is_uk_mobile_number(phone):
         userdata.patient_phone = phone
     userdata.patient_id = user_id
     userdata.system_prompt = system_prompt
-    userdata.organization_context = OrganizationContext(org_id, org_config)
-    userdata.customer_context = userdata.organization_context  # Backward compatibility alias
+    userdata.customer_context = CustomerContext(customer_id, customer_config)
     
     try:
         userdata.room_name = ctx.room.name
@@ -925,12 +995,12 @@ async def entrypoint(ctx: JobContext):
     except Exception as e:
         logger.error(f"Error getting room name and session id: {e}")
 
-    # Get organization-specific voice configuration
-    voice_config = org_config.get("voice", {})
+    # Get customer-specific voice configuration
+    voice_config = customer_config.get("voice", {})
     voice_id = voice_config.get("voice_id", "rfkTsdZrVWEVhDycUYn9")  # Default voice
     voice_model = voice_config.get("model", "eleven_multilingual_v2")
     
-    # Voice settings with organization-specific overrides
+    # Voice settings with customer-specific overrides
     voice_settings_config = voice_config.get("settings", {})
     voice_settings = elevenlabs.VoiceSettings(
         stability=voice_settings_config.get("stability", 0.6),
@@ -939,7 +1009,7 @@ async def entrypoint(ctx: JobContext):
         use_speaker_boost=voice_settings_config.get("use_speaker_boost", True),
     )
     
-    logger.info(f"Using voice: {voice_id} (model: {voice_model}) for organization: {org_id}")
+    logger.info(f"Using voice: {voice_id} (model: {voice_model}) for customer: {customer_id}")
 
     # Create agent session with customer-specific voice
     session = AgentSession[UserData](
@@ -994,13 +1064,13 @@ async def entrypoint(ctx: JobContext):
         ),
     )
 
-    # Use organization-specific greeting
-    greeting = org_config.get("greeting")
+    # Use customer-specific greeting
+    greeting = customer_config.get("greeting")
     if not greeting:
-        # Fallback to generic greeting with organization name
+        # Fallback to generic greeting with customer name
         from customer_context import get_agent_name
-        agent_name = get_agent_name(org_config)
-        greeting = f"Hi, this is {org_name}, I'm {agent_name}, how can I help you?"
+        agent_name = get_agent_name(customer_config)
+        greeting = f"Hi, this is {customer_name}, I'm {agent_name}, how can I help you?"
     
     await session.say(greeting, allow_interruptions=False)
 
@@ -1119,7 +1189,7 @@ async def entrypoint(ctx: JobContext):
                 turns_tts_list,
                 call_duration,
                 transcription,
-                customer_config=org_config,  # Pass org_config for organization-specific data (backward compatibility)
+                customer_config=customer_config,  # Pass customer_config for customer-specific data
             )
             
             # Add sentiment to message config if available
