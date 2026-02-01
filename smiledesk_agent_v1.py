@@ -151,6 +151,132 @@ async def update_patient_id(
     userdata.patient_id = patient_id
 
 
+async def log_call_to_backend(
+    userdata: UserData,
+    org_slug: str,
+    session_id: str,
+    call_start_time: float,
+    call_end_time: float,
+    call_duration: float,
+    transcription: list,
+    sentiment_result: Optional[dict],
+    recording_url: str,
+    usage_collector,
+    turn_collector,
+    turns_stt_ttft_list: list,
+    turns_llm_ttft_list: list,
+    turns_tts_list: list,
+) -> None:
+    """
+    Log completed call to backend API.
+    
+    This function sends call data, transcript, metrics, and analysis to the backend
+    for storage and display in the frontend dashboard.
+    """
+    BACKEND_API = os.getenv("BACKEND_API", "http://localhost:8000")
+    endpoint = f"{BACKEND_API}/internal/{org_slug}/calls"
+    headers = {}
+    if INTERNAL_API_KEY:
+        headers["X-Internal-API-Key"] = INTERNAL_API_KEY
+    
+    # Map call outcome to backend enum values
+    outcome_mapping = {
+        "booked": "booking",
+        "callback_requested": "message",
+        "no_slots": "message",
+        "enquiry_only": "enquiry",
+        "transferred": "transferred",
+        "hung_up": "dropped",
+        "user_hung_up": "dropped",
+    }
+    call_outcome = outcome_mapping.get(userdata.call_outcome, "no_action")
+    
+    # Map sentiment to backend enum values
+    sentiment_mapping = {
+        "positive": "positive",
+        "neutral": "neutral",
+        "negative": "negative",
+    }
+    sentiment = "neutral"
+    if sentiment_result:
+        sentiment = sentiment_mapping.get(sentiment_result.get("label", "neutral").lower(), "neutral")
+    
+    # Build transcript entries
+    transcript_entries = []
+    for item in transcription:
+        if item.get("role") in ["user", "assistant", "agent"]:
+            transcript_entries.append({
+                "role": "user" if item.get("role") == "user" else "agent",
+                "content": item.get("content", ""),
+                "timestamp": item.get("timestamp"),
+            })
+    
+    # Calculate metrics
+    # Calculate talk time from turn collector if available
+    talk_time = 0
+    if hasattr(turn_collector, 'turns') and turn_collector.turns:
+        talk_time = sum(turn.duration for turn in turn_collector.turns if turn.is_valid())
+    else:
+        # Fallback: approximate talk time as 70% of call duration
+        talk_time = call_duration * 0.7
+    
+    interruption_count = len([t for t in turns_stt_ttft_list if t and t > 0.5]) if turns_stt_ttft_list else 0
+    
+    # Get booking_id and enquiry_id if available (would be set when booking/enquiry is created)
+    booking_id = None
+    enquiry_id = None
+    
+    # Build caller info
+    caller_name = None
+    if userdata.patient_first_name or userdata.patient_last_name:
+        caller_name = f"{userdata.patient_first_name or ''} {userdata.patient_last_name or ''}".strip()
+    
+    # Build call log data matching backend CallLogCreate model
+    from datetime import datetime, timezone
+    call_data = {
+        "session_id": session_id,
+        "caller": {
+            "phone": userdata.patient_phone or userdata.original_phone_number or "",
+            "name": caller_name,
+            "email": userdata.patient_email,
+            "patient_id": userdata.patient_id,
+        },
+        "started_at": datetime.fromtimestamp(call_start_time, tz=timezone.utc).isoformat(),
+        "ended_at": datetime.fromtimestamp(call_end_time, tz=timezone.utc).isoformat(),
+        "outcome": call_outcome,
+        "sentiment": sentiment,
+        "booking_id": booking_id,
+        "enquiry_id": enquiry_id,
+        "metrics": {
+            "duration_seconds": int(call_duration),
+            "talk_time_seconds": int(talk_time),
+            "hold_time_seconds": 0,
+            "transfer_count": 1 if userdata.call_outcome == "transferred" else 0,
+            "interruption_count": interruption_count,
+        },
+        "transcript": transcript_entries,
+        "recording_url": recording_url,
+        "recording_duration_seconds": int(call_duration),
+        "summary": None,  # Could be generated from transcript if needed
+        "key_topics": [],  # Could be extracted from transcript if needed
+        "action_items": [],  # Could be extracted from transcript if needed
+        "is_test_call": "test" in session_id.lower() or "fake" in session_id.lower(),
+        "was_transferred": userdata.call_outcome == "transferred",
+        "agent_name": userdata.customer_context.config.get("ai_receptionist", {}).get("agent_name", "Sophia"),
+        "agent_voice": userdata.customer_context.config.get("ai_receptionist", {}).get("voice", "alloy"),
+    }
+    
+    try:
+        response = requests.post(endpoint, json=call_data, headers=headers, timeout=15)
+        response.raise_for_status()
+        logger.info(f"Call logged successfully to backend: {session_id}")
+    except requests.exceptions.RequestException as e:
+        logger.error(f"Error logging call to backend: {e}")
+        if hasattr(e, 'response') and e.response is not None:
+            logger.error(f"Response status: {e.response.status_code}, body: {e.response.text}")
+        # Don't raise - allow call to complete even if logging fails
+
+
 async def register_callback_request(
     context: RunContext_T,
 ) -> str:
@@ -839,7 +965,7 @@ async def entrypoint(ctx: JobContext):
     call_start_time = time.time()
     chat_ctx_info = ChatContextInfo()
     turn_collector = TurnCollector(call_start_time)
-    global user_id, session
+    global session
     logger.info(f"room_name: {ctx.room.name}")
 
     # Connect and wait for participant first
@@ -985,7 +1111,8 @@ async def entrypoint(ctx: JobContext):
     userdata.original_phone_number = phone
     if check_if_phone_number_is_uk_mobile_number(phone):
         userdata.patient_phone = phone
-    userdata.patient_id = user_id
+    # patient_id will be set when patient is found/created during the call
+    userdata.patient_id = None
     userdata.system_prompt = system_prompt
     userdata.customer_context = CustomerContext(customer_id, customer_config)
     
@@ -997,7 +1124,12 @@ async def entrypoint(ctx: JobContext):
 
     # Get customer-specific voice configuration
     voice_config = customer_config.get("voice", {})
-    voice_id = voice_config.get("voice_id", "rfkTsdZrVWEVhDycUYn9")  # Default voice
+    # Get voice ID from config - use org-specific voice if available
+    voice_id = voice_config.get("voice_id")
+    if not voice_id:
+        # Fallback to default if not configured (log warning)
+        voice_id = "rfkTsdZrVWEVhDycUYn9"
+        logger.warning(f"No voice_id configured for {customer_id}, using default voice")
     voice_model = voice_config.get("model", "eleven_multilingual_v2")
     
     # Voice settings with customer-specific overrides
@@ -1199,6 +1331,28 @@ async def entrypoint(ctx: JobContext):
             # Add call outcome to message config
             message_config["call_outcome"] = userdata.call_outcome or "unknown"
             logger.info(f"Call outcome for Slack: {message_config['call_outcome']}")
+            
+            # Log call to backend API
+            try:
+                await log_call_to_backend(
+                    userdata=userdata,
+                    org_slug=customer_id,
+                    session_id=sid,
+                    call_start_time=call_start_time,
+                    call_end_time=call_end_time,
+                    call_duration=call_duration,
+                    transcription=transcription,
+                    sentiment_result=sentiment_result,
+                    recording_url=get_recording_url(customer_config, room_name),
+                    usage_collector=usage_collector,
+                    turn_collector=turn_collector,
+                    turns_stt_ttft_list=turns_stt_ttft_list,
+                    turns_llm_ttft_list=turns_llm_ttft_list,
+                    turns_tts_list=turns_tts_list,
+                )
+            except Exception as e:
+                logger.error(f"Error logging call to backend: {e}")
+                # Continue - don't fail the entire shutdown if logging fails
             
             await send_metrics_slack_notification(message_config)
             # await send_slack_message(

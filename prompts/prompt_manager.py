@@ -1,12 +1,13 @@
-def format_prompt(prompt_template: str, variables: dict) -> str:
-
 import requests
 import os
 import yaml
+import logging
 from jinja2 import Template
 
+logger = logging.getLogger("smiledesk-agent")
+
 BACKEND_API = os.getenv("BACKEND_API", "http://localhost:8000")
-BACKEND_API_TOKEN = os.getenv("BACKEND_API_TOKEN", "")
+INTERNAL_API_KEY = os.getenv("INTERNAL_API_KEY", "")
 
 def format_prompt(prompt_template: str, variables: dict) -> str:
     jinja_template = Template(prompt_template)
@@ -31,18 +32,34 @@ class PromptManager:
 
     @staticmethod
     def load_prompts_from_api(org_id: str):
+        """
+        Load prompts from backend API using internal endpoint.
+        
+        Note: System prompts are now included in the org config endpoint.
+        This method attempts to load from internal config endpoint.
+        """
         headers = {}
-        if BACKEND_API_TOKEN:
-            headers["Authorization"] = f"Bearer {BACKEND_API_TOKEN}"
-        # Note: This endpoint may not exist in new backend API
-        url = f"{BACKEND_API}/api/v1/organizations/{org_id}/prompts"
+        if INTERNAL_API_KEY:
+            headers["X-Internal-API-Key"] = INTERNAL_API_KEY
+        
+        # Use internal config endpoint which includes AI receptionist config
+        url = f"{BACKEND_API}/internal/{org_id}/config"
         try:
-            response = requests.get(url, headers=headers)
+            response = requests.get(url, headers=headers, timeout=10)
             if response.status_code == 200:
-                return response.json()
-            else:
+                config_data = response.json()
+                # Extract system prompt from AI receptionist config if available
+                ai_config = config_data.get("ai_receptionist", {})
+                system_prompt = ai_config.get("system_prompt_override") or ai_config.get("default_greeting", "")
+                # Return in expected format (empty dict if no prompts found)
+                if system_prompt:
+                    return {"system_prompt": system_prompt}
                 return {}
-        except Exception:
+            else:
+                logger.warning(f"Failed to load prompts from API: {response.status_code}")
+                return {}
+        except Exception as e:
+            logger.warning(f"Error loading prompts from API: {e}")
             return {}
 
     def get_prompt_with_variables(self, prompt_key: str, variables: dict) -> str:

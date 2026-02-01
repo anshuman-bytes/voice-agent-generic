@@ -270,11 +270,19 @@ def get_recording_url(org_config: Dict[str, Any], room_name: str) -> str:
     
     Returns:
         Full URL to the recording file
+    
+    Raises:
+        ValueError: If org_id cannot be determined from config
     """
     azure_config = org_config.get("azure_storage", {})
     container = azure_config.get("container", DEFAULT_AZURE_CONTAINER)
-    # Get organization ID from config
-    org_id = org_config.get("org_id") or org_config.get("organization_id", "default")
+    # Get organization ID from config - must be present for multi-tenant
+    org_id = org_config.get("org_id") or org_config.get("organization_id")
+    if not org_id:
+        raise ValueError(
+            "Cannot generate recording URL: org_id not found in organization config. "
+            "This indicates a configuration error."
+        )
     folder = azure_config.get("folder", org_id)
     
     return f"{DEFAULT_AZURE_BASE_URL}/{container}/{folder}/{room_name}.ogg"
