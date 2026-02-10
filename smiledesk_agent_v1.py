@@ -1,10 +1,12 @@
 import logging
 import requests
+import httpx
 import yaml
 import os
 import pytz
 import asyncio
 import time
+import hashlib
 
 from dataclasses import dataclass
 from typing import Annotated, Literal, Optional
@@ -19,7 +21,14 @@ from constants.constants import (
     MIN_INTERRUPTION_WORDS,
 )
 
-from utils.common import send_slack_message, check_if_phone_number_is_uk_mobile_number, get_phone, get_system_prompt
+from utils.common import (
+    send_slack_message,
+    check_if_phone_number_is_uk_mobile_number,
+    get_phone,
+    get_system_prompt,
+    extract_org_id_from_metadata,
+    extract_org_id_from_attributes,
+)
 from utils.slack import get_slack_message_config, send_metrics_slack_notification
 from utils.sentiment import analyze_sentiment
 
@@ -65,12 +74,50 @@ from customer_context import (
 logger = logging.getLogger("smiledesk-agent")
 logger.setLevel(logging.INFO)
 
+# Audit logger for sensitive PII data (separate handler with restricted access)
+audit_logger = logging.getLogger("smiledesk-audit")
+audit_logger.setLevel(logging.INFO)
+
+# Configure audit logger with secure handler: write to restricted file
+# and disable propagation to prevent PII from reaching regular app logs
+audit_log_path = os.getenv("AUDIT_LOG_PATH", "/var/log/smiledesk/audit.log")
+try:
+    # Create directory if it doesn't exist (for local testing)
+    audit_log_dir = os.path.dirname(audit_log_path)
+    if audit_log_dir and not os.path.exists(audit_log_dir):
+        os.makedirs(audit_log_dir, mode=0o700, exist_ok=True)
+    
+    # Create file handler for audit logger with restricted permissions
+    audit_handler = logging.FileHandler(audit_log_path)
+    audit_handler.setLevel(logging.INFO)
+    
+    # Strict formatter for audit trail (timestamp, level, message only - no module info)
+    audit_formatter = logging.Formatter(
+        fmt='%(asctime)s [%(levelname)s] %(message)s',
+        datefmt='%Y-%m-%d %H:%M:%S'
+    )
+    audit_handler.setFormatter(audit_formatter)
+    audit_logger.addHandler(audit_handler)
+    
+    # Disable propagation to prevent audit entries from reaching stdout/stderr or parent loggers
+    audit_logger.propagate = False
+except Exception as e:
+    # Fallback: log setup errors to main logger, but continue
+    logger.warning(f"Failed to configure audit logger: {e}. Audit logs may not be properly separated.")
+    audit_logger.propagate = False
+
 load_dotenv()
 
 INTERNAL_API_KEY = os.getenv("INTERNAL_API_KEY", "")
 
 # Global session variable
 session = None
+
+
+def hash_patient_id(patient_id: str) -> str:
+    """Hash patient ID for logging without exposing full value."""
+    return hashlib.sha256(patient_id.encode()).hexdigest()[:8]
+
 
 patient_types = Literal["new", "existing"]
 booking_types = Literal["private", "nhs"]
@@ -149,6 +196,188 @@ async def update_patient_id(
 ) -> str:
     userdata = context.userdata
     userdata.patient_id = patient_id
+
+
+async def find_existing_patient(org_slug: str, phone: str) -> Optional[dict]:
+    """
+    Find existing patient by phone number.
+    
+    Returns patient data if found, None otherwise.
+    """
+    BACKEND_API = os.getenv("BACKEND_API", "http://localhost:8000")
+    endpoint = f"{BACKEND_API}/internal/{org_slug}/patients"
+    headers = {}
+    if INTERNAL_API_KEY:
+        headers["X-Internal-API-Key"] = INTERNAL_API_KEY
+    
+    try:
+        async with httpx.AsyncClient() as client:
+            response = await client.get(
+                endpoint,
+                headers=headers,
+                params={"phone": phone},
+                timeout=10
+            )
+            response.raise_for_status()
+            try:
+                data = response.json()
+            except Exception as e:  # JSONDecodeError or other parse errors
+                logger.error(f"Failed to parse patient lookup response (status {response.status_code}): {type(e).__name__}")
+                audit_logger.info(f"Patient lookup response parse failed - status {response.status_code}")
+                return None
+            
+            if data.get("found") and data.get("patient"):
+                # Safely extract patient and ID
+                patient = data.get("patient", {})
+                patient_id = patient.get("id")
+                
+                if patient_id:
+                    logger.info(f"Found existing patient with ID: {hash_patient_id(patient_id)}")
+                    # Log full details to audit logger for record-keeping
+                    audit_logger.info(f"Patient lookup successful - Patient ID: {patient_id}, Phone: {phone}")
+                else:
+                    logger.warning("Patient record found but missing ID field")
+                    audit_logger.info(f"Patient lookup returned record without ID - Phone: {phone}")
+                
+                return patient
+            else:
+                logger.info("No existing patient found")
+                return None
+    except httpx.RequestError as e:
+        logger.warning(f"Error finding patient: {type(e).__name__}")
+        return None
+    except httpx.HTTPStatusError as e:
+        logger.warning(f"Patient lookup failed with status {e.response.status_code}")
+        return None
+
+
+
+async def create_patient_record(
+    org_slug: str,
+    first_name: str,
+    last_name: str,
+    phone: str,
+    email: Optional[str] = None,
+    date_of_birth: Optional[str] = None,
+    sms_consent: bool = False,
+    email_consent: bool = False,
+) -> Optional[dict]:
+    """
+    Create a new patient record in the backend.
+    
+    Returns patient data if successful, None otherwise.
+    """
+    BACKEND_API = os.getenv("BACKEND_API", "http://localhost:8000")
+    endpoint = f"{BACKEND_API}/internal/{org_slug}/patients"
+    headers = {}
+    if INTERNAL_API_KEY:
+        headers["X-Internal-API-Key"] = INTERNAL_API_KEY
+    
+    patient_data = {
+        "first_name": first_name,
+        "last_name": last_name,
+        "phone": phone,
+        "source": "ai_call",
+        "sms_consent": sms_consent,
+        "email_consent": email_consent,
+    }
+    
+    if email:
+        patient_data["email"] = email
+    
+    if date_of_birth:
+        patient_data["date_of_birth"] = date_of_birth
+    
+    try:
+        async with httpx.AsyncClient() as client:
+            response = await client.post(
+                endpoint,
+                json=patient_data,
+                headers=headers,
+                timeout=10
+            )
+            response.raise_for_status()
+            try:
+                patient = response.json()
+            except Exception as e:  # JSONDecodeError or other parse errors
+                logger.error(f"Failed to parse patient creation response (status {response.status_code}): {type(e).__name__}")
+                audit_logger.info(f"Patient creation response parse failed - status {response.status_code}")
+                return None
+            
+            # Safely extract patient ID
+            patient_id = patient.get("id")
+            if patient_id:
+                logger.info(f"Created patient with ID: {hash_patient_id(patient_id)}")
+                # Log full details to audit logger for record-keeping
+                audit_logger.info(f"Patient created - Patient ID: {patient_id}, Name: {first_name} {last_name}, Phone: {phone}")
+            else:
+                logger.error(f"Patient creation succeeded but response missing ID field. Response: {patient}")
+                audit_logger.info(f"Patient creation response missing ID - Name: {first_name} {last_name}, Phone: {phone}")
+            
+            return patient
+    except httpx.RequestError as e:
+        logger.error(f"Error creating patient: {type(e).__name__}")
+        return None
+    except httpx.HTTPStatusError as e:
+        logger.error(f"Patient creation failed with status {e.response.status_code}")
+        return None
+
+
+async def ensure_patient_exists(userdata: UserData) -> bool:
+    """
+    Ensure patient record exists in backend.
+    
+    If patient_id is not set, tries to find existing patient or create new one.
+    Returns True if patient exists (found or created), False otherwise.
+    """
+    if userdata.patient_id:
+        # Patient already exists
+        return True
+    
+    # Validate customer context first
+    if not userdata.customer_context:
+        logger.error("Cannot ensure patient exists: customer_context is None")
+        return False
+    
+    org_slug = userdata.customer_context.org_id
+    phone = userdata.patient_phone or userdata.original_phone_number
+    
+    if not phone:
+        logger.warning("Cannot ensure patient exists: no phone number")
+        return False
+    
+    # Try to find existing patient
+    patient = await find_existing_patient(org_slug, phone)
+    if patient:
+        userdata.patient_id = patient["id"]
+        # Update userdata with patient info if not already set
+        if not userdata.patient_first_name and patient.get("first_name"):
+            userdata.patient_first_name = patient["first_name"]
+        if not userdata.patient_last_name and patient.get("last_name"):
+            userdata.patient_last_name = patient["last_name"]
+        if not userdata.patient_email and patient.get("email"):
+            userdata.patient_email = patient["email"]
+        logger.info(f"Found existing patient: {hash_patient_id(userdata.patient_id)}")
+        return True
+    
+    # If not found and we have name, create new patient
+    if userdata.patient_first_name and userdata.patient_last_name:
+        patient = await create_patient_record(
+            org_slug=org_slug,
+            first_name=userdata.patient_first_name,
+            last_name=userdata.patient_last_name,
+            phone=phone,
+            email=userdata.patient_email,
+            date_of_birth=userdata.patient_dob,
+            sms_consent=True,
+            email_consent=True,
+        )
+        if patient:
+            userdata.patient_id = patient["id"]
+            logger.info(f"Created new patient: {hash_patient_id(userdata.patient_id)}")
+            return True
+    
+    return False
 
 
 async def log_call_to_backend(
@@ -304,7 +533,7 @@ async def register_callback_request(
         "subject": "Callback Request - No Slots Available",
         "message": "Patient requested callback. No appointment slots were available.",
         "priority": "medium",
-        "call_id": userdata.session_id or None,
+        # "call_id": userdata.session_id or None,
         "preferred_callback_time": None,
     }
     
@@ -573,7 +802,7 @@ async def handle_callback_request_and_forward_message_to_team(
         "subject": "Message from Patient",
         "message": message or "No message provided",
         "priority": "medium",
-        "call_id": userdata.session_id or None,
+        # "call_id": userdata.session_id or None,
         "preferred_callback_time": None,
     }
     
@@ -614,6 +843,18 @@ async def update_name(
     userdata = context.userdata
     userdata.patient_first_name = first_name
     userdata.patient_last_name = last_name
+    
+    # Try to create/find patient record now that we have the name
+    if not userdata.patient_id:
+        try:
+            patient_created = await ensure_patient_exists(userdata)
+            if patient_created:
+                logger.info(f"Patient record ensured: {userdata.patient_id}")
+            else:
+                logger.warning("Could not create/find patient record, will retry later")
+        except Exception as e:
+            logger.warning(f"Error ensuring patient exists in update_name: {e}")
+    
     return ""
 
 
@@ -713,7 +954,7 @@ async def get_appointment_availability(
     # Use internal endpoint with API key authentication
     org_slug = userdata.customer_context.org_id
     params = {
-        "service_name": userdata.consultation_type,  # Backend expects service_name, not service_id
+        "service_id": userdata.service_id,
         # patient_type not used by internal endpoint
     }
     if userdata.preferred_doctor_id:
@@ -880,6 +1121,13 @@ async def book_appointment(
         userdata.is_in_booking_tool_call = False
         return "Please provide the consultation type first."
 
+    # Ensure patient exists in backend before booking
+    patient_created = await ensure_patient_exists(userdata)
+    if not patient_created:
+        logger.warning("Failed to create/find patient record, proceeding with booking anyway")
+        # Continue with booking even if patient creation failed
+        # The booking will still have caller info
+
     BACKEND_API = os.getenv("BACKEND_API", "http://localhost:8000")
     # Use internal endpoint with API key authentication
     org_slug = userdata.customer_context.org_id
@@ -915,7 +1163,7 @@ async def book_appointment(
                 "duration_minutes": 30,  # Default duration
             },
             "source": "ai_receptionist",
-            "call_id": userdata.session_id,
+            # "call_id": userdata.session_id,   # avoid ObjectId cast error in backend
             "payment_type": "private" if userdata.booking_type == "private" else "nhs",
             "notes": f"Booking for: {userdata.patient_relationship or 'self'}",
         }
@@ -972,12 +1220,18 @@ async def entrypoint(ctx: JobContext):
     await ctx.connect(auto_subscribe=AutoSubscribe.AUDIO_ONLY)
     participant = await ctx.wait_for_participant()
     phone = get_phone(participant)
-    if not phone:
-        phone = "+917093727695"  # Fallback phone for testing
-        logger.warning("No phone number found, using fallback")
+
+    org_slug = (
+        extract_org_id_from_metadata(getattr(ctx.room, "metadata", None))
+        or extract_org_id_from_metadata(getattr(participant, "metadata", None))
+        or extract_org_id_from_attributes(getattr(participant, "attributes", {}))
+    )
+    if not org_slug:
+        logger.error("No org_slug found in dispatch metadata; cannot route call")
+        raise ValueError("Missing org_slug in dispatch metadata")
 
     # Use AgentFactory to get customer context/config
-    session_metadata = {"room_name": ctx.room.name, "phone": phone}
+    session_metadata = {"org_id": org_slug, "phone": phone}
     agent_session_obj = await AgentFactory.create_agent(session_metadata)
     customer_id = agent_session_obj.customer_id
     customer_config = agent_session_obj.config
@@ -1051,68 +1305,14 @@ async def entrypoint(ctx: JobContext):
     except Exception as e:
         logger.error(f"Error starting room composite egress: {e}")
 
-    # TODO: Create user in backend - Old endpoint doesn't exist in new API structure
-    # Update this to use: POST /internal/{org_slug}/patients when implementing
-    # BACKEND_API = os.getenv("BACKEND_API")
-    # api_url = f"{BACKEND_API}/user/create"  # OLD - doesn't exist
-    # headers = {"Authorization": f"Bearer {BACKEND_API_TOKEN}"}
-    logger.info("Skipping user creation - endpoint needs to be updated to /internal/{org}/patients")
-    
-    # Commented out old user creation code - update when implementing patient endpoint
-    # recording_url = get_recording_url(customer_config, ctx.room.name)
-    # max_retries_user_creation = 3
-    # retry_delay_user_creation = 1.0
-    # last_exception_user_creation = None
-    # user_id = None
-    #
-    # for attempt in range(max_retries_user_creation):
-    #     try:
-    #         logger.info(
-    #             f"Creating user (attempt {attempt + 1}/{max_retries_user_creation})"
-    #         )
-    #         response = requests.post(
-    #             api_url,
-    #             json={
-    #                 "phone": phone,
-    #                 "session_id": ctx.job.room.sid,
-    #                 "room_name": ctx.room.name,
-    #                 "recording_url": recording_url,
-    #             },
-    #             headers=headers,
-    #         )
-    #         response.raise_for_status()
-    #         response_data = response.json()
-    #         logger.info(f"response_data: {response_data}")
-    #         user_id = response_data["id"]
-    #         logger.info(f"Successfully created user on attempt {attempt + 1}")
-    #         break
-    #     except requests.exceptions.RequestException as e:
-    #         last_exception_user_creation = e
-    #         logger.warning(
-    #             f"Failed to create user on attempt {attempt + 1}/{max_retries_user_creation}: {e}"
-    #         )
-    #
-    #         if attempt < max_retries_user_creation - 1:
-    #             logger.info(f"Retrying in {retry_delay_user_creation} seconds...")
-    #             await asyncio.sleep(retry_delay_user_creation)
-    #         else:
-    #             logger.error(
-    #                 f"Failed to create user after {max_retries_user_creation} attempts. "
-    #                 f"Last error: {last_exception_user_creation}"
-    #             )
-    #
-    # # Use fallback user_id if all retries failed
-    # if not user_id:
-    #     user_id = "683eaa436598529c1fc57978"
-    #     logger.error(f"Using default user_id: {user_id}")
+    # Patient creation will happen automatically when name is collected during conversation
+    # or before booking. See ensure_patient_exists() function.
 
     # Create UserData with customer context
     userdata = UserData()
     userdata.original_phone_number = phone
     if check_if_phone_number_is_uk_mobile_number(phone):
         userdata.patient_phone = phone
-    # patient_id will be set when patient is found/created during the call
-    userdata.patient_id = None
     userdata.system_prompt = system_prompt
     userdata.customer_context = CustomerContext(customer_id, customer_config)
     
@@ -1121,6 +1321,28 @@ async def entrypoint(ctx: JobContext):
         userdata.session_id = ctx.job.room.sid
     except Exception as e:
         logger.error(f"Error getting room name and session id: {e}")
+    
+    # Try to find existing patient by phone number at call start
+    if phone:
+        try:
+            patient = await find_existing_patient(customer_id, phone)
+            if patient:
+                userdata.patient_id = patient["id"]
+                # Pre-populate userdata with existing patient info
+                if not userdata.patient_first_name and patient.get("first_name"):
+                    userdata.patient_first_name = patient["first_name"]
+                if not userdata.patient_last_name and patient.get("last_name"):
+                    userdata.patient_last_name = patient["last_name"]
+                if not userdata.patient_email and patient.get("email"):
+                    userdata.patient_email = patient["email"]
+                # Log only hashed patient ID, not names
+                logger.info(f"Found existing patient: {hash_patient_id(userdata.patient_id)}")
+                # Log full details to audit logger for sensitive record-keeping
+                audit_logger.info(f"Patient found at call start - Patient ID: {userdata.patient_id}, Name: {userdata.patient_first_name} {userdata.patient_last_name}")
+            else:
+                logger.info("No existing patient found")
+        except Exception as e:
+            logger.warning(f"Error looking up patient at call start: {e}")
 
     # Get customer-specific voice configuration
     voice_config = customer_config.get("voice", {})

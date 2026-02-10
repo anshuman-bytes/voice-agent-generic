@@ -6,7 +6,7 @@ It handles organization identification, configuration loading, and provides help
 functions for organization-specific operations.
 
 Key Functions:
-- identify_org_from_room(): Determine org_id from room name
+- identify_customer_from_phone(): Determine org_id from phone
 - load_org_config(): Load full organization configuration from backend API
 - get_recording_url(): Generate organization-specific recording URL
 """
@@ -16,6 +16,7 @@ import logging
 import aiohttp
 import asyncio
 from typing import Optional, Dict, Any
+import hashlib
 
 logger = logging.getLogger("smiledesk-agent")
 
@@ -38,58 +39,9 @@ async def identify_org_from_room(
     phone: Optional[str] = None
 ) -> str:
     """
-    Identify organization from room name.
-    
-    MULTI-TENANT: Organization MUST be identifiable from room name.
-    No fallback to default org - this ensures proper multi-tenant isolation.
-    
-    Room Naming Convention:
-    - Format: {org_slug}-{identifier}
-    - Examples: "westbury-call-12345", "dental-clinic-session-xyz"
-    
-    Args:
-        room_name: LiveKit room name (must follow format: {org_slug}-{identifier})
-        phone: Optional phone number from SIP attributes (not used, kept for compatibility)
-    
-    Returns:
-        org_id string (organization slug)
-    
-    Raises:
-        ValueError: If organization cannot be identified from room name
+    DEPRECATED: Phone-only identification. room_name is ignored.
     """
-    org_id = None
-    
-    # Extract organization slug from room name prefix
-    if room_name:
-        # Room names must be formatted as: {org_slug}-{identifier}
-        # Examples: "westbury-call-12345", "dental-clinic-session-abc"
-        parts = room_name.lower().split("-")
-        if len(parts) >= 2:  # Must have at least org_slug and identifier
-            potential_org_id = parts[0]
-            # Skip generic/system prefixes that are not valid org slugs
-            if potential_org_id not in ["room", "call", "test", "dev", "prod", "smiledesk", "livekit"]:
-                org_id = potential_org_id
-                logger.info(f"✓ Identified organization from room name: '{org_id}' (room: '{room_name}')")
-    
-    # STRICT: No fallback - organization must be identifiable
-    if not org_id:
-        error_msg = (
-            f"Unable to identify organization from room name: '{room_name}'\n"
-            f"Room names MUST follow the format: {{org_slug}}-{{identifier}}\n"
-            f"Examples:\n"
-            f"  ✓ 'westbury-call-12345'\n"
-            f"  ✓ 'dental-clinic-call-xyz'\n"
-            f"  ✓ 'smithdental-session-abc'\n"
-            f"  ✗ 'call-12345' (missing org slug)\n"
-            f"  ✗ 'random-name' (ambiguous)\n"
-            f"\n"
-            f"For multi-tenant systems, each organization must be explicitly identified.\n"
-            f"Configure your LiveKit SIP trunk or room creation to include the org slug."
-        )
-        logger.error(error_msg)
-        raise ValueError(error_msg)
-    
-    return org_id
+    return await identify_customer_from_room(phone)
 
 
 async def load_org_config(org_id: str) -> Dict[str, Any]:
@@ -504,41 +456,106 @@ async def create_organization_context(room_name: str, phone: Optional[str] = Non
     This handles the full flow of identifying the organization and loading their config.
     
     Args:
-        room_name: LiveKit room name
-        phone: Optional phone number from SIP
+        room_name: LiveKit room name (ignored; kept for compatibility)
+        phone: Optional phone number from SIP (required for phone-only identification)
     
     Returns:
         Initialized OrganizationContext instance
     """
-    org_id = await identify_org_from_room(room_name, phone)
+    org_id = await identify_customer_from_room(phone)
     config = await load_org_config(org_id)
     return OrganizationContext(org_id, config)
 
 
+async def identify_customer_from_phone(phone: Optional[str]) -> Optional[str]:
+    """
+    Identify organization from an inbound phone number using an internal backend lookup.
+
+    Returns org_slug (string) if found, or None on failure/not-found.
+    """
+    if not phone:
+        return None
+
+    lookup_url = f"{BACKEND_API}/internal/lookup/phone"
+    headers = {}
+    if INTERNAL_API_KEY:
+        headers["X-Internal-API-Key"] = INTERNAL_API_KEY
+
+    timeout = aiohttp.ClientTimeout(total=API_TIMEOUT)
+    last_exception = None
+
+    # Retry with exponential backoff for transient errors
+    for attempt in range(API_RETRY_MAX_ATTEMPTS):
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.get(lookup_url, headers=headers, params={"phone": phone}) as resp:
+                    if resp.status == 200:
+                        data = await resp.json()
+                        # Expecting {"org_slug": "<slug>"} or similar
+                        org_slug = data.get("org_slug") or data.get("org_id") or data.get("organization")
+                        if org_slug:
+                            masked = hashlib.sha256(phone.encode()).hexdigest()[:8]
+                            logger.info(f"Identified org from phone (masked): {masked} -> {org_slug}")
+                            return org_slug
+                        return None
+                    elif resp.status == 404:
+                        return None
+                    else:
+                        # retry on 5xx
+                        text = await resp.text()
+                        logger.warning(f"Phone lookup returned {resp.status}: {text} (attempt {attempt + 1})")
+                        if attempt < API_RETRY_MAX_ATTEMPTS - 1:
+                            await asyncio.sleep(API_RETRY_INITIAL_DELAY * (2 ** attempt))
+                        else:
+                            return None
+
+        except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+            last_exception = e
+            if attempt < API_RETRY_MAX_ATTEMPTS - 1:
+                await asyncio.sleep(API_RETRY_INITIAL_DELAY * (2 ** attempt))
+                continue
+            logger.warning(f"Phone lookup network error: {type(e).__name__}")
+            return None
+
+
+async def identify_customer_from_room(phone: Optional[str]) -> str:
+    """
+    Identify organization/customer using phone-only identification.
+
+    This wrapper is kept for compatibility with `AgentFactory`. It will
+    attempt to resolve the org via `identify_customer_from_phone()` and
+    will raise a ValueError if the phone lookup does not return an org.
+
+    Returns org_id (string) or raises ValueError when identification fails.
+    """
+    # Enforce phone-only identification
+    if not phone:
+        raise ValueError("Phone number required for organization identification")
+
+    org = await identify_customer_from_phone(phone)
+    if org:
+        return org
+
+    masked = hashlib.sha256((phone or "").encode()).hexdigest()[:8]
+    error_msg = (
+        f"Unable to identify organization from phone (masked: {masked}). "
+        f"Ensure inbound phone mapping exists in backend for this number."
+    )
+    logger.error(error_msg)
+    raise ValueError(error_msg)
+
+
+class CustomerContext(OrganizationContext):
+    """Compatibility wrapper used by existing agent code.
+
+    Accepts the same constructor args as OrganizationContext; provides
+    the same properties (`org_id`, `config`, etc.).
+    """
+    def __init__(self, org_id: str, config: Dict[str, Any]):
+        super().__init__(org_id, config)
+
+
 # ============= Alias Functions for Backward Compatibility =============
-
-async def identify_customer_from_room(room_name: str, phone: Optional[str] = None) -> str:
-    """
-    Alias for identify_org_from_room().
-    
-    Maintains compatibility with agent_factory.py which uses 'customer_id' terminology.
-    In this system, customer_id and org_id are the same thing.
-    
-    MULTI-TENANT: Organization must be identifiable from room name.
-    No default fallback - ensures proper isolation between organizations.
-    
-    Args:
-        room_name: LiveKit room name (format: {org_slug}-{identifier})
-        phone: Optional phone number from SIP attributes
-    
-    Returns:
-        Organization identifier (same as org_id)
-    
-    Raises:
-        ValueError: If organization cannot be identified
-    """
-    return await identify_org_from_room(room_name, phone)
-
 
 async def load_customer_config(customer_id: str) -> Dict[str, Any]:
     """

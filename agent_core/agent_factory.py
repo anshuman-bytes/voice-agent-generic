@@ -105,16 +105,19 @@ class AgentFactory:
         Create agent session with customer config (cached or fetched).
         
         Args:
-            session_metadata: Dict with 'room_name' and 'phone'
+            session_metadata: Dict with 'org_id' and/or 'phone'
             
         Returns:
             AgentSession with customer_id and config
         """
-        room_name = session_metadata.get('room_name')
-        phone = session_metadata.get('phone')
+        org_id = session_metadata.get("org_id")
+        phone = session_metadata.get("phone")
         
         # Step 1: Identify customer
-        customer_id = await identify_customer_from_room(room_name, phone)
+        if org_id:
+            customer_id = org_id
+        else:
+            customer_id = await identify_customer_from_room(phone)
         logger.info(f"Creating agent for customer: {customer_id}")
         
         # Step 2: Try cache first

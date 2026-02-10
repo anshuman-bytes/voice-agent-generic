@@ -1,5 +1,7 @@
 import logging
+import json
 import aiohttp
+from typing import Optional, Dict
 from livekit.rtc import Participant, ParticipantKind
 from prompts.prompt_manager import format_prompt
 
@@ -32,6 +34,33 @@ def get_phone(participant: Participant) -> str:
         logger.info(f"Phone: {phone}")
 
     return phone
+
+
+def extract_org_id_from_metadata(metadata: Optional[str]) -> Optional[str]:
+    if not metadata:
+        return None
+    try:
+        data = json.loads(metadata)
+        if isinstance(data, dict):
+            for key in ("org_id", "org_slug", "organization_id", "customer_id"):
+                val = data.get(key)
+                if val:
+                    return str(val)
+    except Exception:
+        pass
+
+    meta = metadata.strip()
+    return meta or None
+
+
+def extract_org_id_from_attributes(attributes: Dict[str, str]) -> Optional[str]:
+    if not attributes:
+        return None
+    for key in ("org_id", "org_slug", "organization_id", "customer_id"):
+        val = attributes.get(key)
+        if val:
+            return str(val)
+    return None
 
 
 def format_slack_message(recording_url: str, room_name: str, user_id: str) -> dict:

@@ -118,8 +118,8 @@ This document describes the architecture of the multi-tenant LiveKit dental agen
 │         ▼                                                     │
 │  ┌──────────────────────────────────────┐                  │
 │  │ identify_customer_from_room()         │                  │
-│  │ • Parse room name                     │                  │
-│  │ • Extract customer ID                 │                  │
+│  │ • Lookup by phone number              │                  │
+│  │ • Resolve customer ID                 │                  │
 │  └──────────────┬────────────────────────┘                  │
 │                 │                                             │
 │                 ▼                                             │
